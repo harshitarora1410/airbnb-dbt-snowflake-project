@@ -1,1 +1,2 @@
-select * from {{ ref('silver_hosts') }}
+SHOW TABLES LIKE 'BRONZE_HOSTS'
+IN SCHEMA AIRBNB.AIRBNB_SNOW_SCHEMA_BRONZE;

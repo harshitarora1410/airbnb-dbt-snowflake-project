@@ -8,3 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+
+# snowflake resources
+ddl.sql
+resources.sql

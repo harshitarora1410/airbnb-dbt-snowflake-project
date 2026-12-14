@@ -1,7 +1,7 @@
 sources:
   - name: staging
     database: airbnb
-    schema: staging
+    schema: AIRBNB_SNOW_SCHEMA
     tables:
       - name: listings
       - name: hosts
