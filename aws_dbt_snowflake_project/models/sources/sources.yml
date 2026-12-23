@@ -1,8 +1,82 @@
+version: 2
+
 sources:
   - name: staging
-    database: airbnb
-    schema: AIRBNB_SNOW_SCHEMA
+    database: "{{ var('cdc_source_database', 'AIRBNB') }}"
+    schema: "{{ var('cdc_source_schema', 'AIRBNB_SNOW_SCHEMA') }}"
     tables:
       - name: listings
+        description: Raw Airbnb listings table in Snowflake.
       - name: hosts
+        description: Raw Airbnb hosts table in Snowflake.
       - name: bookings
+        description: Raw Airbnb bookings table in Snowflake.
+      - name: hosts_cdc
+        description: Append-only CDC event table populated from HOSTS_STREAM (INSERT/UPDATE/DELETE).
+        config:
+          loaded_at_field: cdc_event_ts
+          freshness:
+            warn_after: { count: 24, period: hour }
+            error_after: { count: 72, period: hour }
+        columns:
+          - name: host_id
+            tests:
+              - not_null
+          - name: cdc_operation
+            tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values: ['INSERT', 'UPDATE', 'DELETE']
+          - name: is_deleted
+            tests:
+              - not_null
+          - name: cdc_event_ts
+            tests:
+              - not_null
+      - name: listings_cdc
+        description: Append-only CDC event table populated from LISTINGS_STREAM (INSERT/UPDATE/DELETE).
+        config:
+          loaded_at_field: cdc_event_ts
+          freshness:
+            warn_after: { count: 24, period: hour }
+            error_after: { count: 72, period: hour }
+        columns:
+          - name: listing_id
+            tests:
+              - not_null
+          - name: cdc_operation
+            tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values: ['INSERT', 'UPDATE', 'DELETE']
+          - name: is_deleted
+            tests:
+              - not_null
+          - name: cdc_event_ts
+            tests:
+              - not_null
+      - name: bookings_cdc
+        description: Append-only CDC event table populated from BOOKINGS_STREAM (INSERT/UPDATE/DELETE).
+        config:
+          loaded_at_field: cdc_event_ts
+          freshness:
+            warn_after: { count: 24, period: hour }
+            error_after: { count: 72, period: hour }
+        columns:
+          - name: booking_id
+            tests:
+              - not_null
+          - name: cdc_operation
+            tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values: ['INSERT', 'UPDATE', 'DELETE']
+          - name: is_deleted
+            tests:
+              - not_null
+          - name: cdc_event_ts
+            tests:
+              - not_null

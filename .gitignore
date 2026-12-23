@@ -12,3 +12,6 @@ wheels/
 # snowflake resources
 ddl.sql
 resources.sql
+
+# local CDC setup scripts
+snowflake_cdc/
