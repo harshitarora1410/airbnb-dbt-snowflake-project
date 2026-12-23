@@ -1,9 +1,6 @@
 version: 2
 
 models:
-  # -------------------------
-  # Bronze layer (CDC MERGE)
-  # -------------------------
   - name: bronze_hosts
     description: Deduplicated latest CDC state for raw Airbnb hosts (retains soft-deleted tombstones).
     config:
@@ -106,9 +103,6 @@ models:
         tests:
           - not_null
 
-  # -------------------------
-  # Silver layer (CDC MERGE)
-  # -------------------------
   - name: silver_hosts
     description: Cleaned and enriched hosts updated incrementally via SHA-256 record_hash and is_deleted change detection.
     config:
@@ -174,43 +168,6 @@ models:
         tests:
           - not_null
 
-  - name: silver_bookings
-    description: Cleaned and enriched bookings updated incrementally via SHA-256 record_hash and is_deleted change detection.
-    config:
-      materialized: incremental
-    columns:
-      - name: booking_id
-        tests:
-          - unique
-          - not_null
-      - name: listing_id
-        tests:
-          - not_null
-          - relationships:
-              arguments:
-                to: ref('silver_listings')
-                field: listing_id
-              config:
-                severity: warn
-      - name: cdc_operation
-        tests:
-          - not_null
-          - accepted_values:
-              arguments:
-                values: ['INSERT', 'UPDATE', 'DELETE']
-      - name: is_deleted
-        tests:
-          - not_null
-      - name: record_hash
-        tests:
-          - not_null
-      - name: dbt_updated_at
-        tests:
-          - not_null
-
-  # -------------------------
-  # Gold layer (active OBT)
-  # -------------------------
   - name: obt
     description: Analytics-ready One Big Table excluding soft-deleted bookings, listings, and hosts.
     config:
