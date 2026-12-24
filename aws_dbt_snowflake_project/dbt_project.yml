@@ -4,7 +4,6 @@ version: '1.0.0'
 profile: 'aws_dbt_snowflake_project'
 
 model-paths: ["models"]
-analysis-paths: ["analyses"]
 test-paths: ["tests"]
 seed-paths: ["seeds"]
 macro-paths: ["macros"]

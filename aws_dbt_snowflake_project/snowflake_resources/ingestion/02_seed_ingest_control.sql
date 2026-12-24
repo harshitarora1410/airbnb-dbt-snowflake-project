@@ -76,39 +76,3 @@ THEN
         IS_ACTIVE    = TRUE,
         LOAD_ORDER   = s.LOAD_ORDER,
         UPDATED_AT   = CURRENT_TIMESTAMP()::TIMESTAMP_NTZ;
-
--- -----------------------------------------------------------------------------
--- Validation queries (run manually after seeding)
--- -----------------------------------------------------------------------------
--- 1. Final control table contents
--- SELECT SOURCE_NAME, SOURCE_PATH, TARGET_TABLE, LOAD_TYPE, WATERMARK_COLUMN,
---        LAST_WATERMARK, IS_ACTIVE, LOAD_ORDER, UPDATED_AT
--- FROM AIRBNB.AIRBNB_SNOW_SCHEMA.INGEST_CONTROL
--- ORDER BY LOAD_ORDER;
-
--- 2. Duplicate SOURCE_NAME values (expect 0 rows)
--- SELECT SOURCE_NAME, COUNT(*) AS cnt
--- FROM AIRBNB.AIRBNB_SNOW_SCHEMA.INGEST_CONTROL
--- GROUP BY SOURCE_NAME
--- HAVING COUNT(*) > 1;
-
--- 3. Missing required configuration fields (expect 0 rows)
--- SELECT *
--- FROM AIRBNB.AIRBNB_SNOW_SCHEMA.INGEST_CONTROL
--- WHERE SOURCE_NAME IS NULL
---    OR SOURCE_PATH IS NULL
---    OR TARGET_TABLE IS NULL
---    OR LOAD_TYPE IS NULL
---    OR IS_ACTIVE IS NULL
---    OR LOAD_ORDER IS NULL;
-
--- 4. Invalid LOAD_TYPE values (expect 0 rows)
--- SELECT SOURCE_NAME, LOAD_TYPE
--- FROM AIRBNB.AIRBNB_SNOW_SCHEMA.INGEST_CONTROL
--- WHERE LOAD_TYPE NOT IN ('FULL', 'INCREMENTAL');
-
--- 5. Inactive datasets (informational)
--- SELECT SOURCE_NAME, LOAD_ORDER
--- FROM AIRBNB.AIRBNB_SNOW_SCHEMA.INGEST_CONTROL
--- WHERE IS_ACTIVE = FALSE
--- ORDER BY LOAD_ORDER;

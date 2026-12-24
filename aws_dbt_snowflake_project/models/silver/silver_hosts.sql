@@ -22,7 +22,6 @@ with source_changes as (
         cdc_operation,
         coalesce(is_deleted, false) as is_deleted,
         cdc_event_ts,
-        record_hash as source_record_hash,
         current_timestamp()::timestamp_ntz as dbt_inserted_at,
         current_timestamp()::timestamp_ntz as dbt_updated_at
     from {{ ref('bronze_hosts') }}

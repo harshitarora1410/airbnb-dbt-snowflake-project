@@ -5,12 +5,6 @@ sources:
     database: "{{ var('cdc_source_database', 'AIRBNB') }}"
     schema: "{{ var('cdc_source_schema', 'AIRBNB_SNOW_SCHEMA') }}"
     tables:
-      - name: listings
-        description: Raw Airbnb listings table in Snowflake.
-      - name: hosts
-        description: Raw Airbnb hosts table in Snowflake.
-      - name: bookings
-        description: Raw Airbnb bookings table in Snowflake.
       - name: hosts_cdc
         description: Append-only CDC event table populated from HOSTS_STREAM (INSERT/UPDATE/DELETE).
         config:

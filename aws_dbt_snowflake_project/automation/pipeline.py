@@ -7,7 +7,6 @@ from pathlib import Path
 import snowflake.connector
 import yaml
 
-# Locate directories
 DBT_PROJECT = Path(__file__).resolve().parents[1]
 PROFILES_FILE = DBT_PROJECT / "profiles.yml"
 

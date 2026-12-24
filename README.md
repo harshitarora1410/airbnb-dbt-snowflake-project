@@ -37,21 +37,20 @@ DBT_snowflake/
 ├── .python-version                        # Python 3.12
 ├── pyproject.toml                         # Project metadata & dependencies (dbt-core, dbt-snowflake)
 ├── uv.lock                                # Locked dependency versions for uv
-├── src/dbt_snowflake/                     # Python package placeholder
 └── aws_dbt_snowflake_project/             # dbt project root
     ├── dbt_project.yml                    # dbt config & model schema materializations
     ├── automation/
-    │   └── pipeline.py                    # Python runner for dbt debug -> compile -> run
+    │   ├── pipeline.py                    # Python runner for CDC capture + dbt commands
+    │   └── ingestion/metadata_ingestion.py # Metadata-driven ingestion config reader
     ├── macros/
+    │   ├── cdc_helpers.sql                # CDC row hash, watermark filter, deduplication helpers
     │   ├── multiply.sql                   # Multiplies two columns with rounding
-    │   ├── tag.sql                        # Categorizes price_per_night (low / medium / high)
-    │   └── trimmer.sql                    # String trim & uppercase helper
+    │   └── tag.sql                        # Categorizes price_per_night (low / medium / high)
     ├── models/
-    │   ├── sources/sources.yml            # Raw Snowflake source definitions (AIRBNB.AIRBNB_SNOW_SCHEMA)
+    │   ├── sources/sources.yml            # CDC Snowflake source definitions (AIRBNB.AIRBNB_SNOW_SCHEMA)
     │   ├── bronze/                        # Incremental raw-copy models
     │   ├── silver/                        # Cleaned & enriched incremental models
     │   └── gold/obt.sql                   # Joined One Big Table (bookings + listings + hosts)
-    ├── analyses/                          # Ad-hoc Jinja/SQL exploration scripts
     ├── seeds/
     ├── snapshots/
     └── tests/
