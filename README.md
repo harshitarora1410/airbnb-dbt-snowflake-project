@@ -40,7 +40,8 @@ DBT_snowflake/
 └── aws_dbt_snowflake_project/             # dbt project root
     ├── dbt_project.yml                    # dbt config & model schema materializations
     ├── automation/
-    │   ├── pipeline.py                    # Python runner for CDC capture + dbt commands
+    │   ├── snowflake_utils.py             # Reusable dbt profile / Snowflake connection helper
+    │   ├── pipeline.py                    # Python runner for CDC capture + gated dbt commands
     │   └── ingestion/metadata_ingestion.py # Metadata-driven ingestion config reader
     ├── macros/
     │   ├── cdc_helpers.sql                # CDC row hash, watermark filter, deduplication helpers
@@ -215,45 +216,86 @@ aws_dbt_snowflake_project:
 
 > **Security Warning:** Never commit `profiles.yml` containing real passwords or keys to Git. `aws_dbt_snowflake_project/.gitignore` already ignores `profiles.yml`.
 
+## Prerequisites & Expected Structure
+
+- Install dependencies first (`uv sync` recommended). The launcher does not create or modify virtual environments.
+- Expected layout:
+  - `run_pipeline.bat` (repo root)
+  - `.venv\Scripts\python.exe` (or `venv`/`.env`)
+  - `aws_dbt_snowflake_project\dbt_project.yml`
+  - `aws_dbt_snowflake_project\profiles.yml` (local, gitignored)
+  - `aws_dbt_snowflake_project\automation\pipeline.py`
+
+## Troubleshooting
+
+- **Missing virtual environment / Python**: create it with `uv sync` (or ensure `.venv`, `venv`, or `.env` exists).
+- **dbt not installed**: run `uv sync` in the repo root using the project environment.
+- **Missing profiles.yml**: create `aws_dbt_snowflake_project\profiles.yml` locally (see section 3); it is intentionally gitignored.
+- **Snowflake auth/connection errors**: verify account/user/role/warehouse/database/schema in `profiles.yml` and network/access; rerun `run_pipeline.bat` and inspect the kept-open terminal output. Secrets are not printed by the pipeline.
+
 ---
 
 ## 4. Run the Pipeline
 
-### Option A: Automated Python Runner (Windows)
+### Option A: Single-Click Launcher (Windows)
 
-`aws_dbt_snowflake_project/automation/pipeline.py` runs `dbt debug`, `dbt compile`, and `dbt run` sequentially using `dbt.exe` inside your virtual environment:
+Double-click `run_pipeline.bat` from the repository root in Windows Explorer.
+
+The launcher:
+- resolves the project root from its own location
+- uses `.venv\Scripts\python.exe` (or `venv`/`.env` if present) directly (no manual activation)
+- verifies Python/dbt/dbt_project.yml before running
+- runs `aws_dbt_snowflake_project\automation\pipeline.py`
+- keeps the terminal open and returns a non-zero exit code on failure
+
+You can also run it from a terminal:
 
 ```powershell
-uv run python aws_dbt_snowflake_project/automation/pipeline.py
+.\run_pipeline.bat
+# optional:
+.\run_pipeline.bat --skip-cdc-capture
+.\run_pipeline.bat --skip-reconciliation
+.\run_pipeline.bat --target dev
 ```
 
-*(Note: `pipeline.py` looks for `dbt.exe` next to `sys.executable`. On macOS/Linux, use Option B or update `"dbt.exe"` to `"dbt"` in `pipeline.py`.)*
+### Option B: Run the Pipeline Script Directly
 
-### Option B: Run dbt Commands Manually
+From the repository root (no `cd` into the dbt project required):
 
-Change into the dbt project directory and run dbt commands directly:
+```bash
+.venv\Scripts\python.exe aws_dbt_snowflake_project\automation\pipeline.py
+```
+
+`automation/pipeline.py` resolves the dbt project root dynamically, loads Snowflake credentials via `automation/snowflake_utils.py` (`DBT_PROFILES_DIR`, project `profiles.yml`, or `~/.dbt/profiles.yml` with password or key-pair auth), writes timestamped logs to `logs/pipeline_<UTC_TIMESTAMP>.log`, and runs:
+
+1. **Snowflake CDC capture** (fail-closed — downstream dbt does not run if CDC fails):
+   - Checks `SYSTEM$STREAM_HAS_DATA` for `HOSTS_STREAM`, `LISTINGS_STREAM`, and `BOOKINGS_STREAM`.
+   - Captures before counts from `HOSTS_CDC`, `LISTINGS_CDC`, and `BOOKINGS_CDC`.
+   - Calls `CALL AIRBNB.AIRBNB_SNOW_SCHEMA.SP_CAPTURE_AIRBNB_CDC()` only when pending changes exist.
+   - Captures after counts, logs deltas, and re-checks `SYSTEM$STREAM_HAS_DATA`.
+2. **Gated dbt transformations** (no `--full-refresh`):
+   - `dbt debug`
+   - `dbt compile`
+   - `dbt run --select bronze`
+   - `dbt run --select silver`
+   - `dbt test --select silver`
+   - `dbt run --select gold`
+   - `dbt test --select gold`
+   - `dbt test --select obt`
+3. **Final OBT reconciliation** (read-only):
+   - Logs total/active/deleted row counts across raw, `*_CDC`, Bronze, Silver, and Gold OBT.
+   - Fails if duplicate primary keys exist in any Bronze, Silver, or Gold OBT model.
+
+If CDC capture succeeds and a downstream dbt stage fails, durable `*_CDC` records remain intact so rerunning `pipeline.py` (or `--skip-cdc-capture`) retries safely without losing CDC events.
+
+### Option C: Run dbt Commands Manually
 
 ```bash
 cd aws_dbt_snowflake_project
-
-# 1. Verify Snowflake connection and profile configuration
 dbt debug
-
-# 2. Compile Jinja models and verify SQL generation
 dbt compile
-
-# 3. Build Bronze, Silver, and Gold models in Snowflake
 dbt run
-
-# 4. Run dbt tests (once tests are added under tests/ or schema YAML files)
 dbt test
-```
-
-If using `uv` without manually activating `.venv`, prefix commands with `uv run`:
-
-```bash
-uv run --directory aws_dbt_snowflake_project dbt debug
-uv run --directory aws_dbt_snowflake_project dbt run
 ```
 
 ---
