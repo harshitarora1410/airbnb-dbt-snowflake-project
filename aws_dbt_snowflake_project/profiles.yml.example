@@ -1,0 +1,19 @@
+# Copy to profiles.yml locally (gitignored) or generate securely in CI/CD.
+# Never commit real credentials or private keys to version control.
+aws_dbt_snowflake_project:
+  target: dev
+  outputs:
+    dev:
+      type: snowflake
+      account: "<SNOWFLAKE_ACCOUNT>"
+      user: "<SNOWFLAKE_USER>"
+      # Recommended for CI/CD and service accounts: RSA key-pair auth
+      private_key_path: "/path/to/rsa_key.p8"
+      # Optional: omit if private key is unencrypted
+      private_key_passphrase: "<SNOWFLAKE_PRIVATE_KEY_PASSPHRASE>"
+      # Prefer a dedicated least-privilege role over ACCOUNTADMIN
+      role: "<SNOWFLAKE_ROLE>"
+      warehouse: "<SNOWFLAKE_WAREHOUSE>"
+      database: "<SNOWFLAKE_DATABASE>"
+      schema: "<SNOWFLAKE_SCHEMA>"
+      threads: 1

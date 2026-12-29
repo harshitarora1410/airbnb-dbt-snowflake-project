@@ -1,0 +1,199 @@
+name: Airbnb Data Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "dbt target name (default: dev)"
+        required: false
+        default: "dev"
+        type: string
+      skip_cdc_capture:
+        description: "Skip CDC capture (for safe retry after CDC already succeeded)"
+        required: false
+        default: false
+        type: boolean
+      expected_file:
+        description: "Optional Snowpipe file name to verify in COPY_HISTORY before CDC"
+        required: false
+        default: ""
+        type: string
+  # Optional future schedule (disabled by default until explicitly approved):
+  # schedule:
+  #   - cron: "0 * * * *"
+  # Optional future event-driven trigger (AWS S3 -> Snowpipe -> EventBridge -> Lambda):
+  # repository_dispatch:
+  #   types: [snowpipe_file_loaded]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airbnb-data-pipeline
+  cancel-in-progress: false
+
+jobs:
+  run-pipeline:
+    name: Snowflake CDC & dbt Medallion Pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+      DBT_TARGET: ${{ inputs.target || vars.DBT_TARGET || 'dev' }}
+      SNOWFLAKE_DATABASE: ${{ vars.SNOWFLAKE_DATABASE || 'AIRBNB' }}
+      SNOWFLAKE_SCHEMA: ${{ vars.SNOWFLAKE_SCHEMA || 'AIRBNB_SNOW_SCHEMA' }}
+      SNOWFLAKE_WAREHOUSE: ${{ vars.SNOWFLAKE_WAREHOUSE || 'COMPUTE_WH' }}
+      SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE || 'AIRBNB_PIPELINE_ROLE' }}
+      EXPECTED_FILE: ${{ inputs.expected_file || github.event.client_payload.file_name || '' }}
+      SKIP_CDC: ${{ inputs.skip_cdc_capture || false }}
+      STATUS_FILE: ${{ github.workspace }}/logs/pipeline_status.json
+      LOCK_FILE: ${{ github.workspace }}/logs/pipeline_lock.json
+      LOCK_OWNER_ID: github-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: 1. Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 2. Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 3. Install project dependencies
+        run: uv sync --frozen
+
+      - name: 4. Configure secure Snowflake authentication
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+          SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
+        run: |
+          if [ -z "${SNOWFLAKE_ACCOUNT}" ] || [ -z "${SNOWFLAKE_USER}" ] || [ -z "${SNOWFLAKE_PRIVATE_KEY}" ]; then
+            echo "::error::Missing required Snowflake secrets (SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PRIVATE_KEY)."
+            exit 1
+          fi
+          AUTH_DIR="${RUNNER_TEMP}/snowflake_auth"
+          mkdir -p "${AUTH_DIR}"
+          chmod 700 "${AUTH_DIR}"
+          KEY_PATH="${AUTH_DIR}/rsa_key.p8"
+          printf '%s\n' "${SNOWFLAKE_PRIVATE_KEY}" > "${KEY_PATH}"
+          chmod 600 "${KEY_PATH}"
+
+          PROFILE_PATH="${AUTH_DIR}/profiles.yml"
+          uv run python - <<'PY'
+          import os, pathlib, yaml
+          auth_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "snowflake_auth"
+          key_path = auth_dir / "rsa_key.p8"
+          output = {
+              "type": "snowflake",
+              "account": os.environ["SNOWFLAKE_ACCOUNT"],
+              "user": os.environ["SNOWFLAKE_USER"],
+              "private_key_path": str(key_path),
+              "role": os.environ["SNOWFLAKE_ROLE"],
+              "warehouse": os.environ["SNOWFLAKE_WAREHOUSE"],
+              "database": os.environ["SNOWFLAKE_DATABASE"],
+              "schema": os.environ["SNOWFLAKE_SCHEMA"],
+              "threads": 1,
+          }
+          passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE")
+          if passphrase:
+              output["private_key_passphrase"] = passphrase
+          profile = {
+              "aws_dbt_snowflake_project": {
+                  "target": os.environ["DBT_TARGET"],
+                  "outputs": {os.environ["DBT_TARGET"]: output},
+              }
+          }
+          (auth_dir / "profiles.yml").write_text(yaml.safe_dump(profile), encoding="utf-8")
+          PY
+          chmod 600 "${PROFILE_PATH}"
+          echo "DBT_PROFILES_DIR=${AUTH_DIR}" >> "${GITHUB_ENV}"
+
+      - name: 5. Validate Snowflake connection
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage validate-connection --target "${DBT_TARGET}" --status-file "${STATUS_FILE}"
+
+      - name: Acquire shared pipeline lock
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage acquire-lock --target "${DBT_TARGET}" --owner-id "${LOCK_OWNER_ID}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 6. Validate dbt configuration
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage validate-dbt --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 7. Check Snowpipe ingestion readiness
+        if: env.EXPECTED_FILE != ''
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage check-snowpipe --expected-file "${EXPECTED_FILE}" --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 8. Inspect Snowflake CDC streams
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage inspect-streams --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 9. Execute CDC capture
+        if: env.SKIP_CDC != 'true'
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage capture-cdc --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 10. Verify durable CDC records
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage verify-cdc --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 11. Execute Bronze transformations
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage run-bronze --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 12. Execute Bronze validation
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage test-bronze --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 13. Execute Silver transformations
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage run-silver --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 14. Execute Silver data quality tests
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage test-silver --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 15. Execute Gold transformations
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage run-gold --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 16. Validate final OBT
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage test-obt --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 17. Execute reconciliation
+        run: uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage reconcile --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}"
+
+      - name: 18. Generate execution summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          uv run python aws_dbt_snowflake_project/automation/pipeline.py \
+            --stage summary \
+            --status-file "${STATUS_FILE}" \
+            --summary-file "${GITHUB_STEP_SUMMARY}" \
+            --run-id "${{ github.run_id }}" \
+            --commit-sha "${{ github.sha }}" \
+            --trigger "${{ github.event_name }}" \
+            --final-status "${JOB_STATUS}" || true
+
+      - name: Release shared pipeline lock
+        if: always()
+        run: |
+          if [ -f "${LOCK_FILE}" ]; then
+            uv run python aws_dbt_snowflake_project/automation/pipeline.py --stage release-lock --target "${DBT_TARGET}" --lock-file "${LOCK_FILE}" --status-file "${STATUS_FILE}" || true
+          fi
+
+      - name: Remove temporary credentials
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/snowflake_auth"
+
+      - name: 19. Upload sanitized execution artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-artifacts-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            logs/pipeline_*.log
+            logs/pipeline_status.json
+            aws_dbt_snowflake_project/target/run_results.json
+            aws_dbt_snowflake_project/target/manifest.json

@@ -1,0 +1,188 @@
+version: 2
+
+models:
+  - name: bronze_hosts
+    description: Deduplicated latest CDC state for raw Airbnb hosts (retains soft-deleted tombstones).
+    config:
+      materialized: incremental
+    columns:
+      - name: host_id
+        tests:
+          - unique
+          - not_null
+      - name: cdc_operation
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['INSERT', 'UPDATE', 'DELETE']
+      - name: is_deleted
+        tests:
+          - not_null
+      - name: record_hash
+        tests:
+          - not_null
+      - name: cdc_event_ts
+        tests:
+          - not_null
+      - name: dbt_updated_at
+        tests:
+          - not_null
+
+  - name: bronze_listings
+    description: Deduplicated latest CDC state for raw Airbnb listings (retains soft-deleted tombstones).
+    config:
+      materialized: incremental
+    columns:
+      - name: listing_id
+        tests:
+          - unique
+          - not_null
+      - name: host_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('bronze_hosts')
+                field: host_id
+              config:
+                severity: warn
+      - name: cdc_operation
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['INSERT', 'UPDATE', 'DELETE']
+      - name: is_deleted
+        tests:
+          - not_null
+      - name: record_hash
+        tests:
+          - not_null
+      - name: cdc_event_ts
+        tests:
+          - not_null
+      - name: dbt_updated_at
+        tests:
+          - not_null
+
+  - name: bronze_bookings
+    description: Deduplicated latest CDC state for raw Airbnb bookings (retains soft-deleted tombstones).
+    config:
+      materialized: incremental
+    columns:
+      - name: booking_id
+        tests:
+          - unique
+          - not_null
+      - name: listing_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('bronze_listings')
+                field: listing_id
+              config:
+                severity: warn
+      - name: cdc_operation
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['INSERT', 'UPDATE', 'DELETE']
+      - name: is_deleted
+        tests:
+          - not_null
+      - name: record_hash
+        tests:
+          - not_null
+      - name: cdc_event_ts
+        tests:
+          - not_null
+      - name: dbt_updated_at
+        tests:
+          - not_null
+
+  - name: silver_hosts
+    description: Cleaned and enriched hosts updated incrementally via SHA-256 record_hash and is_deleted change detection.
+    config:
+      materialized: incremental
+    columns:
+      - name: host_id
+        tests:
+          - unique
+          - not_null
+      - name: cdc_operation
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['INSERT', 'UPDATE', 'DELETE']
+      - name: is_deleted
+        tests:
+          - not_null
+      - name: record_hash
+        tests:
+          - not_null
+      - name: dbt_updated_at
+        tests:
+          - not_null
+
+  - name: silver_listings
+    description: Cleaned and enriched listings updated incrementally via SHA-256 record_hash and is_deleted change detection.
+    config:
+      materialized: incremental
+    columns:
+      - name: listing_id
+        tests:
+          - unique
+          - not_null
+      - name: host_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('silver_hosts')
+                field: host_id
+              config:
+                severity: warn
+      - name: price_per_night_tag
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['low', 'medium', 'high']
+      - name: cdc_operation
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['INSERT', 'UPDATE', 'DELETE']
+      - name: is_deleted
+        tests:
+          - not_null
+      - name: record_hash
+        tests:
+          - not_null
+      - name: dbt_updated_at
+        tests:
+          - not_null
+
+  - name: obt
+    description: Analytics-ready One Big Table excluding soft-deleted bookings, listings, and hosts.
+    config:
+      materialized: table
+    columns:
+      - name: booking_id
+        tests:
+          - unique
+          - not_null
+      - name: listing_id
+        tests:
+          - not_null
+      - name: booking_cdc_operation
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['INSERT', 'UPDATE']

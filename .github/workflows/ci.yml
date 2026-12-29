@@ -1,0 +1,126 @@
+name: CI Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Python, dbt & Workflow Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      UV_PYTHON: "3.12"
+      DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+
+      - name: Validate Python syntax
+        run: |
+          uv run python -m py_compile \
+            aws_dbt_snowflake_project/automation/snowflake_utils.py \
+            aws_dbt_snowflake_project/automation/pipeline_lock.py \
+            aws_dbt_snowflake_project/automation/pipeline.py \
+            aws_dbt_snowflake_project/automation/ingestion/metadata_ingestion.py
+
+      - name: Run Python unit tests
+        run: uv run pytest tests/ -v
+
+      - name: Create isolated dummy dbt profile (no live credentials)
+        run: |
+          DUMMY_DIR="${RUNNER_TEMP}/dbt_ci_profile"
+          mkdir -p "${DUMMY_DIR}"
+          cat > "${DUMMY_DIR}/profiles.yml" <<'EOF'
+          aws_dbt_snowflake_project:
+            target: ci
+            outputs:
+              ci:
+                type: snowflake
+                account: dummy_account
+                user: dummy_user
+                password: dummy_password
+                role: dummy_role
+                warehouse: dummy_wh
+                database: AIRBNB
+                schema: AIRBNB_SNOW_SCHEMA
+                threads: 1
+          EOF
+          echo "DBT_PROFILES_DIR=${DUMMY_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Validate dbt project & install packages (if any)
+        working-directory: aws_dbt_snowflake_project
+        run: |
+          if [ -f packages.yml ] || [ -f dependencies.yml ]; then
+            uv run dbt deps --profiles-dir "${DBT_PROFILES_DIR}"
+          else
+            echo "No packages.yml/dependencies.yml found; skipping dbt deps."
+          fi
+
+      - name: Parse dbt project
+        working-directory: aws_dbt_snowflake_project
+        run: uv run dbt parse --target ci --profiles-dir "${DBT_PROFILES_DIR}"
+
+      - name: Validate dbt model dependencies and selectors
+        working-directory: aws_dbt_snowflake_project
+        run: |
+          echo "Models:"
+          uv run dbt ls --target ci --profiles-dir "${DBT_PROFILES_DIR}" --resource-type model --output name
+          echo "Bronze tests:"
+          uv run dbt ls --target ci --profiles-dir "${DBT_PROFILES_DIR}" --select bronze --resource-type test --output name | wc -l
+          echo "Silver tests:"
+          uv run dbt ls --target ci --profiles-dir "${DBT_PROFILES_DIR}" --select silver --resource-type test --output name | wc -l
+          echo "OBT tests:"
+          uv run dbt ls --target ci --profiles-dir "${DBT_PROFILES_DIR}" --select obt --resource-type test --output name | wc -l
+
+      - name: Validate workflow YAML syntax
+        run: |
+          uv run python -c "
+          import pathlib, yaml
+          for path in sorted(pathlib.Path('.github/workflows').glob('*.y*ml')):
+              data = yaml.safe_load(path.read_text(encoding='utf-8'))
+              assert isinstance(data, dict) and 'jobs' in data, f'Invalid workflow: {path}'
+              print(f'Valid YAML workflow: {path}')
+          "
+
+      - name: Clean up dummy profile
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/dbt_ci_profile"
+
+      - name: Publish CI summary
+        if: always()
+        run: |
+          {
+            echo "## CI Validation Summary"
+            echo ""
+            echo "- **Run ID:** \`${{ github.run_id }}\`"
+            echo "- **Commit:** \`${{ github.sha }}\`"
+            echo "- **Trigger:** \`${{ github.event_name }}\`"
+            echo "- **Status:** \`${{ job.status }}\`"
+            echo "- **Live Snowflake accessed:** No (isolated dummy profile used)"
+          } >> "${GITHUB_STEP_SUMMARY}"

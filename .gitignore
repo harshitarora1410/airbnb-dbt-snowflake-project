@@ -8,3 +8,25 @@ wheels/
 
 # Virtual environments
 .venv
+venv/
+.env/
+
+# Environment / secrets
+.env
+*.env
+profiles.yml
+.user.yml
+*.p8
+*.pem
+*.key
+
+# Runtime logs & local status artifacts
+logs/
+*.log
+
+# snowflake resources
+ddl.sql
+resources.sql
+
+# local CDC setup scripts
+snowflake_cdc/
