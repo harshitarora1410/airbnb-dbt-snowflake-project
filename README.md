@@ -309,3 +309,58 @@ dbt test
 | **Silver** | `silver_listings` | Incremental (`unique_key: listing_id`) | Standardizes listing attributes and tags `price_per_night` (`low`, `medium`, `high`) via `tag` macro. |
 | **Silver** | `silver_bookings` | Incremental (`unique_key: booking_id`) | Computes `total_amount` (`nights_booked * booking_amount`) via `multiply` macro. |
 | **Gold** | `obt` | Table | Left-joins `silver_bookings`, `silver_listings`, and `silver_hosts` into a single analytics table in `<target_schema>_gold`. |
+
+---
+
+## 6. GitHub Actions CI/CD
+
+Two independent workflows live under `.github/workflows/`:
+
+| Workflow | File | Triggers | Purpose |
+| :--- | :--- | :--- | :--- |
+| **CI Validation** | `.github/workflows/ci.yml` | `push` / `pull_request` to `main`, `workflow_dispatch` | Validates Python syntax, runs `pytest`, parses dbt with an isolated dummy profile (no secrets), validates selectors & YAML syntax. Never touches live Snowflake. |
+| **Airbnb Data Pipeline** | `.github/workflows/data_pipeline.yml` | `workflow_dispatch` (manual; `schedule` & `repository_dispatch` stubs disabled by default) | Runs all 19 visible stages on `ubuntu-latest` via `pipeline.py --stage <name>`, writes `GITHUB_STEP_SUMMARY`, cleans up temp creds, and uploads sanitized logs/artifacts. |
+
+### Required GitHub Secrets & Variables
+
+Configure these in **Repository → Settings → Secrets and variables → Actions**:
+
+**Secrets (sensitive):**
+- `SNOWFLAKE_ACCOUNT` — Snowflake account identifier (e.g., `ORG-ACCOUNT` or `xy12345.us-east-1`).
+- `SNOWFLAKE_USER` — Dedicated service user (recommended over a personal login).
+- `SNOWFLAKE_PRIVATE_KEY` — PEM-encoded PKCS#8 RSA private key contents.
+- `SNOWFLAKE_PRIVATE_KEY_PASSPHRASE` *(optional)* — Passphrase if the private key is encrypted.
+
+**Variables (non-sensitive):**
+- `SNOWFLAKE_DATABASE` — e.g., `AIRBNB`
+- `SNOWFLAKE_SCHEMA` — e.g., `AIRBNB_SNOW_SCHEMA`
+- `SNOWFLAKE_WAREHOUSE` — e.g., `COMPUTE_WH`
+- `SNOWFLAKE_ROLE` — Least-privilege execution role (recommended: `AIRBNB_PIPELINE_ROLE` instead of `ACCOUNTADMIN`).
+- `DBT_TARGET` — e.g., `dev`
+
+See `aws_dbt_snowflake_project/profiles.yml.example` for the matching local RSA key-pair template.
+
+### Running the Remote Pipeline Manually
+
+1. Open **Actions → Airbnb Data Pipeline → Run workflow**.
+2. Optional inputs:
+   - `target`: dbt target name (default: `dev`).
+   - `skip_cdc_capture`: set `true` when retrying downstream dbt after CDC capture already succeeded.
+   - `expected_file`: optional Snowpipe file name to verify via `INFORMATION_SCHEMA.COPY_HISTORY` before CDC.
+
+### Concurrency & Known Operational Notes
+
+- **Concurrency:** `data_pipeline.yml` sets `concurrency: { group: airbnb-data-pipeline, cancel-in-progress: false }` to prevent overlapping GitHub Actions runs. Note that this does **not** lock against simultaneous local runs (`run_pipeline.bat` / `run_pipeline.sh`). For cross-environment protection, avoid running locally while a remote workflow is active (or introduce a shared Snowflake advisory lock table in a future change).
+- **Least-privilege Snowflake access:** Create a dedicated service user with RSA key-pair auth and grant only required privileges (usage on warehouse/database/schemas, read on streams & raw tables, execute on `SP_CAPTURE_AIRBNB_CDC`, read/write on `*_CDC`, Bronze, Silver, and Gold schemas) rather than `ACCOUNTADMIN`.
+- **Current `HOSTS` / `LISTINGS` state:** `raw_hosts` (`200`) and `raw_listings` (`500`) exist in raw tables, while `HOSTS_CDC`/`BRONZE_HOSTS`/`SILVER_HOSTS` and `LISTINGS_CDC`/`BRONZE_LISTINGS`/`SILVER_LISTINGS` are currently empty (streams healthy, `stale=false`, 0 pending rows). This causes the expected `WARN=1` relationship warning during `dbt test --select silver` and is preserved without bypassing tests or running unapproved backfills.
+
+### Future Event-Driven Integration
+
+The workflow includes a commented-out `repository_dispatch` stub (`types: [snowpipe_file_loaded]`) for the future architecture:
+
+```text
+AWS S3 upload -> Snowpipe -> EventBridge -> AWS Lambda -> GitHub Actions (repository_dispatch)
+  -> check-snowpipe (COPY_HISTORY) -> CDC -> Bronze -> Silver -> Gold OBT -> Reconciliation
+```
+
+Passing `client_payload.file_name` enables Stage 7 (`check-snowpipe`) to verify the expected file reached `LOADED` status before CDC capture runs.

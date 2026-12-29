@@ -16,6 +16,13 @@ venv/
 *.env
 profiles.yml
 .user.yml
+*.p8
+*.pem
+*.key
+
+# Runtime logs & local status artifacts
+logs/
+*.log
 
 # snowflake resources
 ddl.sql
