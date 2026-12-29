@@ -51,6 +51,7 @@ STAGE_CHOICES: tuple[str, ...] = (
     "validate-dbt",
     "check-snowpipe",
     "inspect-streams",
+    "backfill-cdc",
     "capture-cdc",
     "verify-cdc",
     "run-bronze",
@@ -62,6 +63,44 @@ STAGE_CHOICES: tuple[str, ...] = (
     "reconcile",
     "release-lock",
     "summary",
+)
+
+BACKFILL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "entity": "hosts",
+        "raw_table": "HOSTS",
+        "cdc_table": "HOSTS_CDC",
+        "stream_name": "HOSTS_STREAM",
+        "pk_col": "host_id",
+        "columns": (
+            "host_id",
+            "host_name",
+            "host_since",
+            "is_superhost",
+            "response_rate",
+            "created_at",
+        ),
+    },
+    {
+        "entity": "listings",
+        "raw_table": "LISTINGS",
+        "cdc_table": "LISTINGS_CDC",
+        "stream_name": "LISTINGS_STREAM",
+        "pk_col": "listing_id",
+        "columns": (
+            "listing_id",
+            "host_id",
+            "property_type",
+            "room_type",
+            "city",
+            "country",
+            "accommodates",
+            "bedrooms",
+            "bathrooms",
+            "price_per_night",
+            "created_at",
+        ),
+    },
 )
 
 logger = logging.getLogger("airbnb_pipeline")
@@ -364,6 +403,139 @@ def check_snowpipe_file_loaded(
                 "file_name": str(file_name),
                 "status": str(status),
                 "row_count": int(row_count or 0),
+            }
+    finally:
+        conn.close()
+
+
+def backfill_historical_cdc(
+    profile_name: str = DEFAULT_PROFILE_NAME,
+    target: str = "dev",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently backfill historical HOSTS then LISTINGS into durable *_CDC tables.
+
+    Guards against duplicating existing CDC rows, resurrecting soft-deleted records,
+    and superseding pending stream events.
+    """
+    logger.info("[STAGE] Historical CDC backfill (dry_run=%s)", dry_run)
+    cfg, resolved_target, _ = load_profile_config(
+        profile_name=profile_name,
+        target_name=target,
+        project_root=PROJECT_ROOT,
+    )
+    database = cfg["database"]
+    schema = cfg["schema"]
+    conn = get_snowflake_connection(
+        profile_name=profile_name,
+        target_name=resolved_target,
+        project_root=PROJECT_ROOT,
+    )
+    eligible: dict[str, int] = {}
+    before_counts: dict[str, int] = {}
+    after_counts: dict[str, int] = {}
+    inserted: dict[str, int] = {}
+
+    try:
+        with conn.cursor() as cur:
+            for spec in BACKFILL_SPECS:
+                entity = spec["entity"]
+                raw_fqn = f"{database}.{schema}.{spec['raw_table']}"
+                cdc_fqn = f"{database}.{schema}.{spec['cdc_table']}"
+                stream_fqn = f"{database}.{schema}.{spec['stream_name']}"
+                pk = spec["pk_col"]
+
+                cur.execute(f"SELECT COUNT(*) FROM {cdc_fqn}")
+                before_counts[entity] = int(cur.fetchone()[0])
+
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM {raw_fqn} r
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM {cdc_fqn} c WHERE c.{pk} = r.{pk}
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM {stream_fqn} s WHERE s.{pk} = r.{pk}
+                    )
+                    """
+                )
+                eligible[entity] = int(cur.fetchone()[0])
+
+            logger.info("Backfill CDC counts before: %s", before_counts)
+            logger.info("Backfill eligible counts:   %s", eligible)
+
+            if dry_run:
+                logger.info("[DRY-RUN] No rows inserted into *_CDC tables.")
+                return {
+                    "dry_run": True,
+                    "eligible": eligible,
+                    "before_counts": before_counts,
+                    "after_counts": before_counts,
+                    "inserted": {s["entity"]: 0 for s in BACKFILL_SPECS},
+                }
+
+            cur.execute("BEGIN TRANSACTION")
+            try:
+                for spec in BACKFILL_SPECS:
+                    entity = spec["entity"]
+                    raw_fqn = f"{database}.{schema}.{spec['raw_table']}"
+                    cdc_fqn = f"{database}.{schema}.{spec['cdc_table']}"
+                    stream_fqn = f"{database}.{schema}.{spec['stream_name']}"
+                    pk = spec["pk_col"]
+                    cols_sql = ", ".join(spec["columns"])
+                    select_cols_sql = ", ".join(f"r.{c}" for c in spec["columns"])
+
+                    if eligible[entity] == 0:
+                        logger.info("No eligible historical rows for %s; skipping INSERT.", entity)
+                        inserted[entity] = 0
+                        after_counts[entity] = before_counts[entity]
+                        continue
+
+                    cur.execute(
+                        f"""
+                        INSERT INTO {cdc_fqn} (
+                            {cols_sql},
+                            cdc_operation,
+                            is_deleted,
+                            cdc_event_ts,
+                            cdc_seq,
+                            cdc_row_id
+                        )
+                        SELECT
+                            {select_cols_sql},
+                            'INSERT' AS cdc_operation,
+                            FALSE AS is_deleted,
+                            CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::TIMESTAMP_NTZ AS cdc_event_ts,
+                            {database}.{schema}.CDC_EVENT_SEQ.NEXTVAL AS cdc_seq,
+                            'BACKFILL:' || r.{pk}::STRING AS cdc_row_id
+                        FROM {raw_fqn} r
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM {cdc_fqn} c WHERE c.{pk} = r.{pk}
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM {stream_fqn} s WHERE s.{pk} = r.{pk}
+                        )
+                        ORDER BY r.{pk}
+                        """
+                    )
+                    inserted[entity] = int(cur.rowcount or 0)
+                    cur.execute(f"SELECT COUNT(*) FROM {cdc_fqn}")
+                    after_counts[entity] = int(cur.fetchone()[0])
+
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+            logger.info("Backfill inserted deltas:   %s", inserted)
+            logger.info("Backfill CDC counts after:  %s", after_counts)
+            return {
+                "dry_run": False,
+                "eligible": eligible,
+                "before_counts": before_counts,
+                "after_counts": after_counts,
+                "inserted": inserted,
             }
     finally:
         conn.close()
@@ -812,6 +984,7 @@ def execute_single_stage(
     owner_id: str | None = None,
     lock_file: Path | None = None,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    dry_run: bool = False,
 ) -> None:
     """Execute one named pipeline stage and persist sanitized status metadata."""
     started = datetime.now(timezone.utc)
@@ -876,6 +1049,9 @@ def execute_single_stage(
             elif stage == "inspect-streams":
                 result = inspect_snowflake_streams(target=target)
                 update_status_section(status_file, "cdc", result)
+            elif stage == "backfill-cdc":
+                result = backfill_historical_cdc(target=target, dry_run=dry_run)
+                update_status_section(status_file, "backfill", result)
             elif stage == "capture-cdc":
                 if skip_cdc_capture:
                     logger.info("[STAGE] Snowflake CDC capture skipped (--skip-cdc-capture)")
@@ -1047,6 +1223,11 @@ def main() -> int:
         help="Skip shared Snowflake pipeline lock (debug/unit testing only).",
     )
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview eligible rows without inserting (used with --stage backfill-cdc).",
+    )
+    parser.add_argument(
         "--owner-id",
         default=None,
         help="Explicit lock owner ID (defaults to github-<run_id>-<attempt> or local-<host>-<uuid>).",
@@ -1110,6 +1291,7 @@ def main() -> int:
                 owner_id=args.owner_id,
                 lock_file=lock_path,
                 lease_seconds=args.lease_seconds,
+                dry_run=args.dry_run,
             )
     except (
         FileNotFoundError,
